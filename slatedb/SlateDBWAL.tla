@@ -13,12 +13,27 @@
       firstReplayWalId (which is the snapshot id + 1).
     * a set of garbage collector processes that can execute either
       manifest GC or WAL GC.
+    * an optional CDC WalReader (EnableWalReader) that tails WAL objects
+      sequentially without consulting the manifest, modeling SlateDB's
+      WalReader / WalFile::iterator().
+    * an optional DbReader (EnableDbReader) that loads a manifest and
+      snapshot, probes the WAL using PR #2341's last_wal_file_id() guard,
+      and replays WAL entries into local state.
         
-    NOTE: ConsistentMachineData is violated when EnableFix = FALSE.
-    See: https://github.com/Vanlightly/s3-wal-collection/issues/2
-    This spec has been updated since this issue was created (but 
-    the issue still applies to this spec), see 
-    SlateDBWAL_TLAPSBENCHBUG.tla for a copy of the original spec.
+    NOTE: ConsistentWalReaderData (EnableWalReader = TRUE) and
+    ConsistentDbReaderData (EnableDbReader = TRUE) are violated when a
+    delayed writer plants an orphan FENCE into a GC-deleted DATA slot.
+    For the earlier writer-side bug before ValidateEpochAfterReplay was
+    adopted (https://github.com/Vanlightly/s3-wal-collection/issues/2),
+    see SlateDBWAL_TLAPSBENCHBUG.tla.
+
+    Warpspec-friendly modeling (isomorphic reachable state graph in TLC,
+    Cranelift JIT, and CUDA GPU):
+    * manifest, wal, and snapshot are fixed-domain functions over sound
+      constant-derived bounds (ManifestIds, WalIds) using disjoint empty
+      sentinels (NoManifest, NoWalEntry, <<>>) and EXCEPT updates.
+    * wManifest, gcManifest, drManifest, gcBoundary, and wal use uniform
+      record layouts instead of mixing records with NIL.
 *)
 
 EXTENDS Naturals, Integers, FiniteSets, FiniteSetsExt, Sequences, TLC
@@ -28,7 +43,8 @@ CONSTANTS Writers,           \* The set of writer processes
           Values,            \* The set of values to append
           MaxWriterRestarts  \* How many times fenced writers can restart
 
-CONSTANTS EnableFix
+CONSTANTS EnableWalReader,   \* Enable the CDC WalReader actor
+          EnableDbReader     \* Enable the DbReader actor (with PR #2341 guard)
 
 \* writer states
 CONSTANTS INITIAL_MANIFEST_LOAD, FIND_NEXT_WAL_ID, CLAIM_EPOCH,
@@ -48,18 +64,40 @@ CONSTANTS MANIFEST_GC, WAL_GC
 CONSTANTS IDLE, LOAD_BOUNDARY, COMPUTE_BOUNDARY, 
           ADVANCE_BOUNDARY, DELETE, DONE
 
+\* DbReader states
+CONSTANTS DR_LOAD_MANIFEST, DR_PROBE_WAL, DR_READY
+
 \* WAL record types
 CONSTANTS DATA, FENCE
 
 CONSTANTS NIL, ILLEGAL_STATE
 
-VARIABLES manifest,         \* Id -> Manifest file (on S3)
+\* Sound finite upper bounds derived from the model constants:
+\* - Each value in Values is appended at most once (`v \notin auxUsedValues`).
+\* - Each writer incarnation writes at most one FENCE entry.
+\* - Each GC advances boundary at most once, bounding CheckBoundary retries.
+\* - Each committed snapshot strictly advances a writer's firstReplayWalId (<= MaxWalId + 1).
+MaxSeqLen == Cardinality(Values)
+MaxIncarnations == Cardinality(Writers) + MaxWriterRestarts
+MaxWalId == MaxIncarnations + MaxSeqLen
+MaxEpoch == MaxIncarnations * (1 + Cardinality(GarbageCollectors))
+MaxManifestId == 1 + MaxEpoch + MaxIncarnations * MaxWalId
+
+ManifestIds == 1..MaxManifestId
+WalIds == 1..MaxWalId
+
+\* Disjoint canonical empty sentinels for fixed-domain stores and optional records
+NoManifest == [id |-> 0, writerEpoch |-> 0, firstReplayWalId |-> 1]
+NoBoundary == [manifestId |-> 0, version |-> -1]
+NoWalEntry == [kind |-> NIL, epoch |-> 0, value |-> NIL]
+
+VARIABLES manifest,         \* 1..MaxManifestId -> ManifestType (NoManifest when absent)
           boundary,         \* GC Boundary file  (on S3)
-          wal,              \* Id -> WAL file (on S3)
-          snapshot,         \* Id -> Snapshot file (on S3) (snapshots of machine data, see spec comments)
+          wal,              \* 1..MaxWalId -> WALObjectType (NoWalEntry when absent)
+          snapshot,         \* 1..MaxWalId -> MachineDataType (<<>> when absent; written snapshots are non-empty)
           wState,           \* Writer -> state
           wEpoch,           \* Writer -> writer epoch
-          wManifest,        \* Writer -> local copy of a manifest
+          wManifest,        \* Writer -> local copy of a manifest (NoManifest when unset)
           wRefreshState,    \* Writer -> manifest refresh state
           wNextWalId,       \* Writer -> the next WAL Id to write to
           wMachineData,     \* Writer -> State-machine data (a sequence of Values)
@@ -67,8 +105,13 @@ VARIABLES manifest,         \* Id -> Manifest file (on S3)
           wSnapshotId,      \* Writer -> snapshot awaiting manifest commit (0 if none)
           gcType,           \* GC -> type of GC task
           gcState,          \* GC -> state
-          gcBoundary,       \* GC -> local copy of the boundary file
-          gcManifest        \* GC -> local copy of a manifest
+          gcBoundary,       \* GC -> local copy of the boundary file (NoBoundary when unset)
+          gcManifest,       \* GC -> local copy of a manifest (NoManifest when unset)
+          wrNextWalId,      \* WalReader (CDC) -> next WAL Id to read
+          wrData,           \* WalReader (CDC) -> sequence of Values read
+          drState,          \* DbReader -> state
+          drManifest,       \* DbReader -> local copy of a manifest (NoManifest when unset)
+          drMachineData     \* DbReader -> reconstructed state-machine data
 
 VARIABLES auxUsedValues,    
           auxWrittenEntries, \* Successful write history
@@ -78,8 +121,11 @@ storeVars == <<manifest, boundary, wal, snapshot>>
 writerVars == <<wState, wEpoch, wManifest, wRefreshState, wNextWalId,
                 wMachineData, wReplayId, wSnapshotId>>
 gcVars == <<gcType, gcState, gcBoundary, gcManifest>>
+walReaderVars == <<wrNextWalId, wrData>>
+dbReaderVars == <<drState, drManifest, drMachineData>>
+readerVars == <<walReaderVars, dbReaderVars>>
 auxVars == <<auxUsedValues, auxWrittenEntries, auxRestarts>>
-vars == <<storeVars, writerVars, gcVars, auxVars>>
+vars == <<storeVars, writerVars, gcVars, readerVars, auxVars>>
 
 Symmetry ==
       Permutations(Writers)
@@ -90,11 +136,32 @@ Symmetry ==
 \* HELPERS
 \* ****************************************************
 
-LastWalId == IF DOMAIN wal = {} THEN 0 ELSE Max(DOMAIN wal)
-ReadWalEntry(id) == IF id \in DOMAIN wal THEN wal[id] ELSE NIL
-LastManifestId == Max(DOMAIN manifest)
+ManifestDomain == {id \in ManifestIds : manifest[id].id /= 0}
+WalDomain == {id \in WalIds : wal[id].kind /= NIL}
+SnapshotDomain == {id \in WalIds : snapshot[id] /= <<>>}
+
+LastWalId == IF WalDomain = {} THEN 0 ELSE Max(WalDomain)
+ReadWalEntry(id) == IF id \in WalDomain THEN wal[id] ELSE NoWalEntry
+LastManifestId == Max(ManifestDomain)
 ReadLastManifest == manifest[LastManifestId]
-ReadSnapshot(id) == IF id \in DOMAIN snapshot THEN snapshot[id] ELSE NIL
+ReadSnapshot(id) == IF id \in SnapshotDomain THEN snapshot[id] ELSE <<>>
+
+\* Models SlateDbWalStore::last_seen_wal_id(startAfter):
+\* largest k >= startAfter such that every WAL id in (startAfter+1)..k exists
+\* on object storage (existence check only, without inspecting size/kind).
+ContiguousLastWalId(startAfter) ==
+    LET valid == {k \in startAfter..LastWalId :
+                    \A id \in (startAfter + 1)..k : id \in WalDomain}
+    IN IF valid = {} THEN startAfter ELSE Max(valid)
+
+\* Replays all DATA entries in start..last (skipping 0-byte FENCE markers,
+\* modeling SlateDbWalIterator::try_open_file_iter mapping EmptySSTable
+\* to EmptyIterator). Assumes every id in start..last is in WalDomain.
+ReplayWalDataRange(start, last) ==
+    IF last < start THEN <<>>
+    ELSE LET walSeq  == [i \in 1..(last - start + 1) |-> wal[start + i - 1]]
+             dataSeq == SelectSeq(walSeq, LAMBDA e : e.kind = DATA)
+         IN [i \in 1..Len(dataSeq) |-> dataSeq[i].value]
 
 \* ******************************************************************
 \* ACTIONS
@@ -155,7 +222,7 @@ WriterInitialManifestLoad(w) ==
             /\ wState' = [wState EXCEPT ![w] = FIND_NEXT_WAL_ID]
        ELSE /\ RefreshManifest(w)
             /\ UNCHANGED wState
-    /\ UNCHANGED <<storeVars, gcVars, auxVars, wEpoch, wNextWalId, 
+    /\ UNCHANGED <<storeVars, gcVars, readerVars, auxVars, wEpoch, wNextWalId, 
                    wMachineData, wReplayId, wSnapshotId>>
 
 (* ---------------------------------------------------------
@@ -172,7 +239,7 @@ FindNextWalId(w) ==
     /\ wState' = [wState EXCEPT ![w] = CLAIM_EPOCH]
     /\ \E id \in wManifest[w].firstReplayWalId..(LastWalId + 1) :
         wNextWalId' = [wNextWalId EXCEPT ![w] = id]
-    /\ UNCHANGED <<storeVars, gcVars, auxVars, wEpoch, wManifest, 
+    /\ UNCHANGED <<storeVars, gcVars, readerVars, auxVars, wEpoch, wManifest, 
                    wRefreshState, wMachineData, wReplayId, wSnapshotId>>
 
 (* ---------------------------------------------------------
@@ -191,14 +258,14 @@ ClaimEpoch(w) ==
     /\ LET newManifestId == wManifest[w].id + 1 
            newManifest == [wManifest[w] EXCEPT !.id = newManifestId,
                                                !.writerEpoch = @ + 1]
-       IN \/ /\ newManifestId \in DOMAIN manifest
+       IN \/ /\ newManifestId \in ManifestDomain
              /\ wState' = [wState EXCEPT ![w] = REFRESH_BEFORE_CLAIM]
              /\ UNCHANGED <<manifest, wManifest>>
-          \/ /\ newManifestId \notin DOMAIN manifest
-             /\ manifest' =  manifest @@ (newManifestId :> newManifest)
+          \/ /\ newManifestId \notin ManifestDomain
+             /\ manifest' = [manifest EXCEPT ![newManifestId] = newManifest]
              /\ wManifest' = [wManifest EXCEPT ![w] = newManifest]
              /\ wState' = [wState EXCEPT ![w] = CHECK_BOUNDARY]
-    /\ UNCHANGED <<gcVars, auxVars, wal, snapshot, boundary, wNextWalId,  
+    /\ UNCHANGED <<gcVars, readerVars, auxVars, wal, snapshot, boundary, wNextWalId,  
                    wEpoch, wRefreshState, wMachineData, wReplayId, wSnapshotId>>
 
 (* ---------------------------------------------------------
@@ -219,7 +286,7 @@ RefreshBeforeClaim(w) ==
             /\ ResetManifestRefresh(w)
        ELSE /\ RefreshManifest(w)
             /\ UNCHANGED wState
-    /\ UNCHANGED <<storeVars, gcVars, auxVars, wEpoch, wNextWalId,
+    /\ UNCHANGED <<storeVars, gcVars, readerVars, auxVars, wEpoch, wNextWalId,
                    wMachineData, wReplayId, wSnapshotId>>
 
 (* ---------------------------------------------------------
@@ -243,7 +310,7 @@ CheckBoundary(w) ==
             \/ /\ wManifest[w].id > currBoundary
                /\ wEpoch' = [wEpoch EXCEPT ![w] = wManifest[w].writerEpoch]
                /\ wState' = [wState EXCEPT ![w] = CHECK_WAL_ID]
-    /\ UNCHANGED <<storeVars, gcVars, auxVars, wManifest, wRefreshState,
+    /\ UNCHANGED <<storeVars, gcVars, readerVars, auxVars, wManifest, wRefreshState,
                    wNextWalId, wMachineData, wReplayId, wSnapshotId>>
 
 (* ---------------------------------------------------------
@@ -267,7 +334,7 @@ CheckWalId(w) ==
             /\ wState' = [wState EXCEPT ![w] = VALIDATE_AFTER_RECOMPUTE]
        ELSE /\ wState' = [wState EXCEPT ![w] = WRITE_FENCE]
             /\ UNCHANGED wNextWalId
-    /\ UNCHANGED <<storeVars, gcVars, auxVars, wEpoch, wManifest,
+    /\ UNCHANGED <<storeVars, gcVars, readerVars, auxVars, wEpoch, wManifest,
                    wRefreshState, wMachineData, wReplayId, wSnapshotId>>
 
 (* ---------------------------------------------------------
@@ -300,7 +367,7 @@ ValidateAfterRecompute(w) ==
             /\ ResetManifestRefresh(w)
        ELSE /\ RefreshManifest(w)
             /\ UNCHANGED wState
-    /\ UNCHANGED <<storeVars, gcVars, auxVars, wEpoch, wNextWalId,
+    /\ UNCHANGED <<storeVars, gcVars, readerVars, auxVars, wEpoch, wNextWalId,
                    wMachineData, wReplayId, wSnapshotId>>
 
 (* ---------------------------------------------------------
@@ -325,19 +392,20 @@ ValidateAfterRecompute(w) ==
 
 WriteFenceWalEntry(w) ==
     /\ wState[w] = WRITE_FENCE
-    /\ \/ /\ wNextWalId[w] \in DOMAIN wal
+    /\ \/ /\ wNextWalId[w] \in WalDomain
           /\ wState' = [wState EXCEPT ![w] = VALIDATE_BEFORE_RETRY]
           /\ UNCHANGED <<wal>>
-       \/ /\ wNextWalId[w] \notin DOMAIN wal
-          /\ LET entry == [kind  |-> FENCE, 
-                           epoch |-> wEpoch[w]]
+       \/ /\ wNextWalId[w] \notin WalDomain
+          /\ LET entry == [kind  |-> FENCE,
+                           epoch |-> wEpoch[w],
+                           value |-> NIL]
              IN
-                /\ wal' = wal @@ (wNextWalId[w] :> entry)
+                /\ wal' = [wal EXCEPT ![wNextWalId[w]] = entry]
                 /\ wState' = [wState EXCEPT ![w] =
                                 IF wNextWalId[w] >= wManifest[w].firstReplayWalId
                                 THEN VALIDATE_BEFORE_REPLAY
                                 ELSE ILLEGAL_STATE]
-    /\ UNCHANGED <<gcVars, auxVars, manifest, snapshot, boundary, wEpoch, 
+    /\ UNCHANGED <<gcVars, readerVars, auxVars, manifest, snapshot, boundary, wEpoch, 
                    wManifest, wRefreshState, wNextWalId, wMachineData, 
                    wReplayId, wSnapshotId>>
 
@@ -368,7 +436,7 @@ ValidateEpochBeforeWalFenceRetry(w) ==
             /\ ResetManifestRefresh(w)
        ELSE /\ RefreshManifest(w)
             /\ UNCHANGED <<wState, wNextWalId>>
-    /\ UNCHANGED <<storeVars, gcVars, auxVars, wEpoch, wMachineData, 
+    /\ UNCHANGED <<storeVars, gcVars, readerVars, auxVars, wEpoch, wMachineData, 
                    wReplayId, wSnapshotId>>
 
 (* ---------------------------------------------------------
@@ -381,13 +449,16 @@ ValidateEpochBeforeWalFenceRetry(w) ==
     is not strictly part of SlateDB, but a minor tweak to
     make the spec work like the others in this repo.
 
-    NOTE: With EnableFix enabling ValidateEpochAfterReplay,
-    we shouldn't actually need ValidateEpochBeforeReplay,
-    for correctness anyway.
+    NOTE: With ValidateEpochAfterReplay, we shouldn't actually
+    need ValidateEpochBeforeReplay, for correctness anyway.
 -----------------------------------------------------------*)
 
 ValidateEpochBeforeReplay(w) ==
     /\ wState[w] = VALIDATE_BEFORE_REPLAY
+    \* /\ wNextWalId' = [wNextWalId EXCEPT ![w] = @ + 1]
+    \* /\ wReplayId' = [wReplayId EXCEPT ![w] = wManifest[w].firstReplayWalId]
+    \* /\ wState' = [wState EXCEPT ![w] = LOAD_SNAPSHOT]
+    \* /\ UNCHANGED <<wRefreshState, wManifest>>
     /\ IF ManifestRefreshDone(w)
        THEN /\ \/ /\ wEpoch[w] < wManifest[w].writerEpoch
                   /\ wState' = [wState EXCEPT ![w] = FENCED]
@@ -402,7 +473,7 @@ ValidateEpochBeforeReplay(w) ==
             /\ ResetManifestRefresh(w)
        ELSE /\ RefreshManifest(w)
             /\ UNCHANGED <<wState, wNextWalId, wReplayId>>
-    /\ UNCHANGED <<storeVars, gcVars, auxVars, wEpoch, wMachineData, wSnapshotId>>
+    /\ UNCHANGED <<storeVars, gcVars, readerVars, auxVars, wEpoch, wMachineData, wSnapshotId>>
 
 (* ---------------------------------------------------------
     ACTION: LoadSnapshot
@@ -417,18 +488,17 @@ ValidateEpochBeforeReplay(w) ==
 LoadSnapshot(w) ==
     /\ wState[w] = LOAD_SNAPSHOT
     /\ LET snapshotId == wManifest[w].firstReplayWalId - 1
-           readSnapshot == IF snapshotId = 0
-                           THEN <<>> 
-                           ELSE ReadSnapshot(snapshotId)
+           missing == snapshotId /= 0 /\ snapshotId \notin SnapshotDomain
+           readSnapshot == IF snapshotId = 0 THEN <<>> ELSE ReadSnapshot(snapshotId)
        IN
-          \/ /\ readSnapshot = NIL
+          \/ /\ missing
              /\ wState' = [wState EXCEPT ![w] = FENCED]
              /\ UNCHANGED <<wMachineData, wReplayId>>
-          \/ /\ readSnapshot /= NIL
+          \/ /\ ~missing
              /\ wMachineData' = [wMachineData EXCEPT ![w] = readSnapshot]
              /\ wReplayId' = [wReplayId EXCEPT ![w] = wManifest[w].firstReplayWalId]
              /\ wState' = [wState EXCEPT ![w] = REPLAY_WAL]
-    /\ UNCHANGED <<storeVars, gcVars, auxVars, wEpoch, wManifest, wRefreshState,
+    /\ UNCHANGED <<storeVars, gcVars, readerVars, auxVars, wEpoch, wManifest, wRefreshState,
                    wNextWalId, wSnapshotId>>
 
 (* ---------------------------------------------------------
@@ -451,19 +521,16 @@ LoadSnapshot(w) ==
     erroneously does not exist (should never happen).
 -----------------------------------------------------------*)
 
-PostReplayState ==
-    IF EnableFix THEN VALIDATE_AFTER_REPLAY ELSE READY
-
 ReplayWAL(w) ==
     /\ wState[w] = REPLAY_WAL
     /\ LET id   == wReplayId[w]
            read == ReadWalEntry(id)
        IN
           IF id = wNextWalId[w]
-          THEN /\ wState' = [wState EXCEPT ![w] = PostReplayState]
+          THEN /\ wState' = [wState EXCEPT ![w] = VALIDATE_AFTER_REPLAY]
                /\ wReplayId' = [wReplayId EXCEPT ![w] = 0]
                /\ UNCHANGED wMachineData
-          ELSE IF read = NIL
+          ELSE IF read.kind = NIL
           THEN /\ wState' = [wState EXCEPT ![w] = VALIDATE_BEFORE_NOT_FOUND]
                /\ UNCHANGED <<wReplayId, wMachineData>>
           ELSE IF read.kind = DATA
@@ -473,7 +540,7 @@ ReplayWAL(w) ==
           ELSE /\ read.kind = FENCE
                /\ wReplayId' = [wReplayId EXCEPT ![w] = @ + 1]
                /\ UNCHANGED <<wState, wMachineData>>
-    /\ UNCHANGED <<storeVars, gcVars, auxVars, wEpoch, wNextWalId, 
+    /\ UNCHANGED <<storeVars, gcVars, readerVars, auxVars, wEpoch, wNextWalId, 
                    wManifest, wRefreshState, wSnapshotId>>
 
 (* ---------------------------------------------------------
@@ -497,7 +564,7 @@ ValidateBeforeNotFound(w) ==
             /\ ResetManifestRefresh(w)
        ELSE /\ RefreshManifest(w)
             /\ UNCHANGED wState
-    /\ UNCHANGED <<storeVars, gcVars, auxVars, wEpoch, 
+    /\ UNCHANGED <<storeVars, gcVars, readerVars, auxVars, wEpoch, 
                    wNextWalId, wReplayId, wMachineData, wSnapshotId>>
 
 (* ---------------------------------------------------------
@@ -538,7 +605,7 @@ ValidateEpochAfterReplay(w) ==
             /\ ResetManifestRefresh(w)
        ELSE /\ RefreshManifest(w)
             /\ UNCHANGED wState
-    /\ UNCHANGED <<storeVars, gcVars, auxVars, wEpoch, wNextWalId,
+    /\ UNCHANGED <<storeVars, gcVars, readerVars, auxVars, wEpoch, wNextWalId,
                    wReplayId, wMachineData, wSnapshotId>>
 
 (* ---------------------------------------------------------
@@ -553,14 +620,14 @@ RestartFencedWriter(w) ==
     /\ wState[w] = FENCED
     /\ wState' = [wState EXCEPT ![w] = INITIAL_MANIFEST_LOAD]
     /\ wEpoch' = [wEpoch EXCEPT ![w] = 0]
-    /\ wManifest' = [wManifest EXCEPT ![w] =  NIL]
+    /\ wManifest' = [wManifest EXCEPT ![w] = NoManifest]
     /\ wRefreshState' = [wRefreshState EXCEPT ![w] = REFRESH_LOAD]
     /\ wNextWalId' = [wNextWalId EXCEPT ![w] =  1]
     /\ wMachineData' = [wMachineData EXCEPT ![w] =  <<>>]
     /\ wReplayId' = [wReplayId EXCEPT ![w] =  0]
     /\ wSnapshotId' = [wSnapshotId EXCEPT ![w] =  0]
     /\ auxRestarts' = auxRestarts + 1
-    /\ UNCHANGED <<storeVars, gcVars, auxUsedValues, auxWrittenEntries>>
+    /\ UNCHANGED <<storeVars, gcVars, readerVars, auxUsedValues, auxWrittenEntries>>
 
 (* ---------------------------------------------------------
     ACTION: AppendEntryToWAL
@@ -579,7 +646,7 @@ RestartFencedWriter(w) ==
 AppendEntryToWAL(w, v) ==
     /\ wState[w] = READY
     /\ v \notin auxUsedValues
-    /\ \/ /\ wNextWalId[w] \in DOMAIN wal
+    /\ \/ /\ wNextWalId[w] \in WalDomain
           /\ wState' = [wState EXCEPT ![w] = FENCED]
           /\ UNCHANGED <<wal, wNextWalId, wMachineData, auxUsedValues,
                          auxWrittenEntries>>
@@ -587,15 +654,15 @@ AppendEntryToWAL(w, v) ==
                         epoch |-> wEpoch[w],
                         value |-> v]
           IN
-            /\ wNextWalId[w] \notin DOMAIN wal
-            /\ wal' = wal @@ (wNextWalId[w] :> entry)
+            /\ wNextWalId[w] \notin WalDomain
+            /\ wal' = [wal EXCEPT ![wNextWalId[w]] = entry]
             /\ wNextWalId' = [wNextWalId EXCEPT ![w] = @ + 1]
             /\ wMachineData' = [wMachineData EXCEPT ![w] = Append(@, v)]
             /\ auxUsedValues' = auxUsedValues \union {v}
             /\ auxWrittenEntries' = Append(auxWrittenEntries, [walId |-> wNextWalId[w],
                                                                value |-> v])
             /\ UNCHANGED wState
-    /\ UNCHANGED <<gcVars, manifest, snapshot, boundary,
+    /\ UNCHANGED <<gcVars, readerVars, manifest, snapshot, boundary,
                    wEpoch, wManifest, wRefreshState, wReplayId,
                    wSnapshotId, auxRestarts>>
 
@@ -620,10 +687,10 @@ WriteSnapshot(w) ==
                              ELSE wNextWalId[w] - 1
        IN
           /\ nextSnapshotId > lastSnapshotId
-          /\ nextSnapshotId \notin DOMAIN snapshot
-          /\ snapshot' = snapshot @@ (nextSnapshotId :> wMachineData[w])
+          /\ nextSnapshotId \notin SnapshotDomain
+          /\ snapshot' = [snapshot EXCEPT ![nextSnapshotId] = wMachineData[w]]
           /\ wSnapshotId' = [wSnapshotId EXCEPT ![w] = nextSnapshotId]
-    /\ UNCHANGED <<gcVars, auxVars, wal, manifest, boundary, 
+    /\ UNCHANGED <<gcVars, readerVars, auxVars, wal, manifest, boundary, 
                    wState, wEpoch, wManifest, wRefreshState, wNextWalId,
                    wMachineData, wReplayId>>
 
@@ -651,15 +718,15 @@ CommitSnapshot(w) ==
            newManifest == [wManifest[w] EXCEPT !.id = newManifestId,
                                                !.firstReplayWalId = snapshotId + 1]
        IN
-          \/ /\ newManifestId \in DOMAIN manifest
+          \/ /\ newManifestId \in ManifestDomain
              /\ wState' = [wState EXCEPT ![w] = FENCED]
              /\ UNCHANGED <<manifest, wManifest>>
-          \/ /\ newManifestId \notin DOMAIN manifest
-             /\ manifest' = manifest @@ (newManifestId :> newManifest)
+          \/ /\ newManifestId \notin ManifestDomain
+             /\ manifest' = [manifest EXCEPT ![newManifestId] = newManifest]
              /\ wManifest' = [wManifest EXCEPT ![w] = newManifest]
              /\ UNCHANGED wState
     /\ wSnapshotId' = [wSnapshotId EXCEPT ![w] = 0]
-    /\ UNCHANGED <<gcVars, auxVars, wal, snapshot, boundary, wRefreshState,
+    /\ UNCHANGED <<gcVars, readerVars, auxVars, wal, snapshot, boundary, wRefreshState,
                    wEpoch, wNextWalId, wMachineData, wReplayId>>
 
 \* Manifest + WAL GC ---------------------------------------------------------
@@ -678,7 +745,7 @@ StartGC(gc) ==
         /\ gcType' = [gcType EXCEPT ![gc] = type]
         /\ gcManifest' = [gcManifest EXCEPT ![gc] = ReadLastManifest]
         /\ gcState' = [gcState EXCEPT ![gc] = LOAD_BOUNDARY]
-        /\ UNCHANGED <<storeVars, writerVars, auxVars, gcBoundary>>
+        /\ UNCHANGED <<storeVars, writerVars, readerVars, auxVars, gcBoundary>>
 
 (* ---------------------------------------------------------
     ACTION: LoadGcBoundary
@@ -704,7 +771,7 @@ LoadGcBoundary(gc) ==
                             IF gcType[gc] = MANIFEST_GC
                             THEN COMPUTE_BOUNDARY
                             ELSE DELETE]
-    /\ UNCHANGED <<storeVars, writerVars, auxVars,
+    /\ UNCHANGED <<storeVars, writerVars, readerVars, auxVars,
                    gcManifest, gcType>>
     
 (* ---------------------------------------------------------
@@ -715,20 +782,20 @@ LoadGcBoundary(gc) ==
     can delete. 
 -----------------------------------------------------------*)
 
-MaxManifestId(gc) ==
-    IF ~\E id \in DOMAIN manifest : id < gcManifest[gc].id
+MaxManifestIdBelow(gc) ==
+    IF ~\E id \in ManifestDomain : id < gcManifest[gc].id
     THEN 0
-    ELSE CHOOSE id \in DOMAIN manifest : 
+    ELSE CHOOSE id \in ManifestDomain : 
                     /\ id < gcManifest[gc].id
-                    /\ ~\E id1 \in DOMAIN manifest :
+                    /\ ~\E id1 \in ManifestDomain :
                         /\ id1 < gcManifest[gc].id
                         /\ id1 > id
              
 ComputeMaxManifestId(gc) ==
     /\ gcState[gc] = COMPUTE_BOUNDARY
-    /\ gcBoundary' = [gcBoundary EXCEPT ![gc].manifestId = MaxManifestId(gc)]
+    /\ gcBoundary' = [gcBoundary EXCEPT ![gc].manifestId = MaxManifestIdBelow(gc)]
     /\ gcState' = [gcState EXCEPT ![gc] = ADVANCE_BOUNDARY]
-    /\ UNCHANGED <<storeVars, writerVars, auxVars, gcManifest, 
+    /\ UNCHANGED <<storeVars, writerVars, readerVars, auxVars, gcManifest, 
                    gcType>>
 
 (* ---------------------------------------------------------
@@ -755,7 +822,7 @@ AdvanceGcBoundary(gc) ==
                /\ gcState' = [gcState EXCEPT ![gc] = DELETE]
        ELSE /\ gcState' = [gcState EXCEPT ![gc] = DONE]
             /\ UNCHANGED <<boundary, gcBoundary>>
-    /\ UNCHANGED <<writerVars, auxVars, manifest, wal, snapshot, 
+    /\ UNCHANGED <<writerVars, readerVars, auxVars, manifest, wal, snapshot, 
                    gcManifest, gcType>>
 
 (* ---------------------------------------------------------
@@ -769,11 +836,11 @@ AdvanceGcBoundary(gc) ==
 DeleteManifest(gc) ==
     /\ gcType[gc] = MANIFEST_GC
     /\ gcState[gc] = DELETE
-    /\ \E id \in DOMAIN manifest :
+    /\ \E id \in ManifestDomain :
         /\ id <= gcBoundary[gc].manifestId
-        /\ manifest' = [i \in (DOMAIN manifest \ {id}) |-> manifest[i]]
+        /\ manifest' = [manifest EXCEPT ![id] = NoManifest]
         /\ UNCHANGED <<boundary, wal, snapshot,
-                       writerVars, gcVars, auxVars>>
+                       writerVars, gcVars, readerVars, auxVars>>
 
 (* ---------------------------------------------------------
     ACTION: DeleteWalEntry
@@ -790,11 +857,11 @@ DeletableWalEntry(gc, id) ==
 DeleteWalEntry(gc) ==
     /\ gcType[gc] = WAL_GC
     /\ gcState[gc] = DELETE
-    /\ \E id \in DOMAIN wal :
+    /\ \E id \in WalDomain :
         /\ DeletableWalEntry(gc, id)
-        /\ wal' = [i \in (DOMAIN wal \ {id}) |-> wal[i]]
+        /\ wal' = [wal EXCEPT ![id] = NoWalEntry]
     /\ UNCHANGED <<manifest, boundary, snapshot,
-                   writerVars, gcVars, auxVars>>
+                   writerVars, gcVars, readerVars, auxVars>>
 
 (* ---------------------------------------------------------
     ACTION: DeleteSnapshot
@@ -810,29 +877,135 @@ DeletableSnapshot(gc, id) ==
 DeleteSnapshot(gc) ==
     /\ gcType[gc] = WAL_GC
     /\ gcState[gc] = DELETE
-    /\ \E id \in DOMAIN snapshot :
+    /\ \E id \in SnapshotDomain :
         /\ DeletableSnapshot(gc, id)
-        /\ snapshot' = [i \in (DOMAIN snapshot \ {id}) |-> snapshot[i]]
+        /\ snapshot' = [snapshot EXCEPT ![id] = <<>>]
         /\ UNCHANGED <<boundary, wal, manifest, writerVars, 
-                       gcVars, auxVars>>
+                       gcVars, readerVars, auxVars>>
+
+\* Readers (CDC WalReader & DbReader) ----------------------------------------
+
+(* ---------------------------------------------------------
+    ACTION: WalReaderReadNext
+
+    Models SlateDB's CDC WalReader / WalFile::iterator()
+    (slatedb/src/wal_reader.rs). Tails WAL IDs sequentially
+    without reading the manifest:
+    - If wrNextWalId does not exist (not yet written, or GC'd),
+      the reader cannot advance (NotFound stops the CDC stream).
+    - If it is a DATA object, appends its value and advances.
+    - If it is a FENCE object (0-byte WAL), maps EmptySSTable
+      to EmptyIterator and advances.
+
+    When a delayed writer writes an orphan FENCE into a
+    GC-deleted DATA slot, WalReader silently skips that slot
+    and permanently loses the deleted entry.
+-----------------------------------------------------------*)
+
+WalReaderReadNext ==
+    /\ EnableWalReader
+    /\ wrNextWalId \in WalDomain
+    /\ LET entry == wal[wrNextWalId]
+       IN IF entry.kind = DATA
+          THEN /\ wrData' = Append(wrData, entry.value)
+               /\ wrNextWalId' = wrNextWalId + 1
+          ELSE /\ wrNextWalId' = wrNextWalId + 1
+               /\ UNCHANGED wrData
+    /\ UNCHANGED <<storeVars, writerVars, gcVars, dbReaderVars, auxVars>>
+
+(* ---------------------------------------------------------
+    ACTION: DbReaderLoadManifest
+
+    Models DbReader::open / ManifestPoller loading the latest
+    valid manifest and its corresponding snapshot, then
+    pausing before probing /wal/ (gated by EnableDbReader).
+-----------------------------------------------------------*)
+
+DbReaderLoadManifest ==
+    /\ EnableDbReader
+    /\ drState = DR_LOAD_MANIFEST
+    /\ LET m          == ReadLastManifest
+           snapshotId == m.firstReplayWalId - 1
+           missing    == snapshotId /= 0 /\ snapshotId \notin SnapshotDomain
+           snap       == IF snapshotId = 0
+                         THEN <<>>
+                         ELSE ReadSnapshot(snapshotId)
+       IN /\ m.id > boundary.manifestId
+          /\ ~missing
+          /\ drManifest' = m
+          /\ drMachineData' = snap
+          /\ drState' = DR_PROBE_WAL
+    /\ UNCHANGED <<storeVars, writerVars, gcVars, walReaderVars, auxVars>>
+
+(* ---------------------------------------------------------
+    ACTION: DbReaderProbeAndReplay
+
+    Models SlateDbWalReader::last_wal_file_id() with PR #2341
+    (slatedb/src/wal/slatedb/reader.rs) followed by
+    DbReaderInner::replay_wal_into() (slatedb/src/db_reader.rs):
+    1. Scans consecutive existing WAL IDs above replayAfter
+       (checking object existence only, not size/kind).
+    2. Reads the latest manifest's replay_after_wal_id.
+    3. Only when last < latestReplayAfter, checks whether
+       wal[last + 1] is missing or a 0-byte FENCE strictly
+       below latestReplayAfter (returning WalTruncated and
+       reloading from manifest).
+    4. When last >= latestReplayAfter (e.g. a newer writer
+       already appended beyond an orphan 0-byte fence), PR #2341
+       is bypassed: SlateDbWalIterator silently skips FENCEs
+       and replays through last into drMachineData with no
+       post-replay manifest check.
+-----------------------------------------------------------*)
+
+DbReaderProbeAndReplay ==
+    /\ EnableDbReader
+    /\ drState = DR_PROBE_WAL
+    /\ LET start             == drManifest.firstReplayWalId
+           replayAfter       == start - 1
+           last              == ContiguousLastWalId(replayAfter)
+           latestManifest    == ReadLastManifest
+           latestReplayAfter == latestManifest.firstReplayWalId - 1
+       IN /\ latestManifest.id > boundary.manifestId
+          /\ IF /\ last < latestReplayAfter
+                /\ LET nextId    == last + 1
+                       nextEntry == ReadWalEntry(nextId)
+                   IN \/ nextEntry.kind = NIL
+                      \/ /\ nextEntry.kind = FENCE
+                         /\ nextId < latestReplayAfter
+             THEN \* WalTruncated: discard stale manifest and reload
+                  /\ drState' = DR_LOAD_MANIFEST
+                  /\ drManifest' = NoManifest
+                  /\ drMachineData' = <<>>
+             ELSE \* PR #2341 passed/bypassed: replay start..last skipping FENCEs
+                  /\ drMachineData' = drMachineData \o ReplayWalDataRange(start, last)
+                  /\ drManifest' = NoManifest
+                  /\ drState' = DR_READY
+    /\ UNCHANGED <<storeVars, writerVars, gcVars, walReaderVars, auxVars>>
 
 \* ****************************************************
 \* TYPE correctness
 \* ****************************************************
 
-DataObjectType == [kind: {DATA}, epoch: Nat, value: Values]
-FenceObjectType == [kind: {FENCE}, epoch: Nat]
-WALObjectType == DataObjectType \union FenceObjectType
+WALObjectType ==
+    [kind: {NIL, DATA, FENCE},
+     epoch: 0..MaxEpoch,
+     value: Values \union {NIL}]
 
 ManifestType ==
-    [id: Nat, 
-     writerEpoch: Nat, 
-     firstReplayWalId: Nat]
+    [id: 0..MaxManifestId,
+     writerEpoch: 0..MaxEpoch,
+     firstReplayWalId: 1..(MaxWalId + 1)]
 
-BoundaryType == [manifestId: Nat, version: Nat]
+BoundaryType ==
+    [manifestId: 0..MaxManifestId,
+     version: 0..Cardinality(GarbageCollectors)]
 
-MachineDataType == Seq(Values)
-HistoryEntryType == [walId: Nat, value: Values]
+GcBoundaryType ==
+    [manifestId: 0..MaxManifestId,
+     version: (-1)..Cardinality(GarbageCollectors)]
+
+MachineDataType == UNION {[1..k -> Values] : k \in 0..MaxSeqLen}
+HistoryEntryType == [walId: WalIds, value: Values]
 
 WriterStates ==
     {INITIAL_MANIFEST_LOAD, FIND_NEXT_WAL_ID, CLAIM_EPOCH, REFRESH_BEFORE_CLAIM,
@@ -841,31 +1014,41 @@ WriterStates ==
      VALIDATE_AFTER_REPLAY, LOAD_SNAPSHOT, REPLAY_WAL, READY, FENCED, NOT_FOUND, 
      ILLEGAL_STATE}
 
+DbReaderStates ==
+    {DR_LOAD_MANIFEST, DR_PROBE_WAL, DR_READY}
+
 TypeOK ==
-    /\ \A id \in DOMAIN manifest : 
-        id \in Nat /\ manifest[id] \in ManifestType /\ manifest[id].id = id
-    /\ \A id \in DOMAIN wal : 
-        id \in Nat /\ wal[id] \in WALObjectType
-    /\ \A id \in DOMAIN snapshot : 
-        id \in Nat /\ snapshot[id] \in Seq(Values)
+    /\ manifest \in [ManifestIds -> ManifestType]
+    /\ \A id \in ManifestDomain : manifest[id].id = id
+    /\ wal \in [WalIds -> WALObjectType]
+    /\ \A id \in WalDomain :
+        (wal[id].kind = DATA => wal[id].value \in Values) /\
+        (wal[id].kind = FENCE => wal[id].value = NIL)
+    /\ snapshot \in [WalIds -> MachineDataType]
     /\ boundary \in BoundaryType
     /\ wState \in [Writers -> WriterStates]
-    /\ wEpoch \in [Writers -> Nat]
-    /\ wManifest \in [Writers -> ManifestType \union {NIL}]
+    /\ wEpoch \in [Writers -> 0..MaxEpoch]
+    /\ wManifest \in [Writers -> ManifestType]
     /\ wRefreshState \in [Writers -> {REFRESH_LOAD, REFRESH_CHECK, REFRESH_DONE}]
-    /\ wNextWalId \in [Writers -> Nat]
+    /\ wNextWalId \in [Writers -> 1..(MaxWalId + 1)]
     /\ wMachineData \in [Writers -> MachineDataType]
-    /\ wReplayId \in [Writers -> Nat]
-    /\ wSnapshotId \in [Writers -> Nat]
+    /\ wReplayId \in [Writers -> 0..(MaxWalId + 1)]
+    /\ wSnapshotId \in [Writers -> 0..MaxWalId]
     /\ gcType \in [GarbageCollectors -> {MANIFEST_GC, WAL_GC, NIL}]
     /\ gcState \in [GarbageCollectors -> {IDLE, LOAD_BOUNDARY, COMPUTE_BOUNDARY, 
                                           ADVANCE_BOUNDARY,
                                           DELETE, DONE, ILLEGAL_STATE}]
-    /\ gcBoundary \in [GarbageCollectors -> BoundaryType \union {NIL}] 
-    /\ gcManifest \in [GarbageCollectors -> ManifestType \union {NIL}]
+    /\ gcBoundary \in [GarbageCollectors -> GcBoundaryType]
+    /\ gcManifest \in [GarbageCollectors -> ManifestType]
+    /\ wrNextWalId \in 1..(MaxWalId + 1)
+    /\ wrData \in MachineDataType
+    /\ drState \in DbReaderStates
+    /\ drManifest \in ManifestType
+    /\ drMachineData \in MachineDataType
     /\ auxUsedValues \in SUBSET Values
     /\ auxWrittenEntries \in Seq(HistoryEntryType)
-    /\ auxRestarts \in Nat
+    /\ Len(auxWrittenEntries) <= MaxSeqLen
+    /\ auxRestarts \in 0..MaxWriterRestarts
 
 \* ****************************************************
 \* INVARIANTS
@@ -910,6 +1093,20 @@ ConsistentMachineData ==
             /\ PrefixOf(wMachineData[w], auxWrittenEntries)
             /\ wManifest[w].id = LastManifestId =>
                 Len(wMachineData[w]) = Len(auxWrittenEntries)
+
+\* INV: ConsistentWalReaderData
+\* A CDC WalReader tailing the WAL must only ever observe a prefix of
+\* the committed write history (never silently skipping a GC-deleted
+\* DATA entry that was overwritten by an orphan FENCE).
+ConsistentWalReaderData ==
+    EnableWalReader => PrefixOf(wrData, auxWrittenEntries)
+
+\* INV: ConsistentDbReaderData
+\* A DbReader serving reads in DR_READY must expose a prefix-consistent
+\* view of the committed write history.
+ConsistentDbReaderData ==
+    (EnableDbReader /\ drState = DR_READY) =>
+        PrefixOf(drMachineData, auxWrittenEntries)
 
 \* INV: ManifestRepresentsCommittedLog
 \* Central WAL safety property: every committed value remains
@@ -964,15 +1161,18 @@ GcCompletes ==
 \* ****************************************************
 
 Init ==
-    /\ manifest = <<>> @@ (1 :> [id               |-> 1,
-                                 writerEpoch      |-> 0, 
-                                 firstReplayWalId |-> 1])
-    /\ wal = <<>>
-    /\ snapshot = <<>>
+    /\ manifest = [id \in ManifestIds |->
+                    IF id = 1
+                    THEN [id               |-> 1,
+                          writerEpoch      |-> 0,
+                          firstReplayWalId |-> 1]
+                    ELSE NoManifest]
+    /\ wal = [id \in WalIds |-> NoWalEntry]
+    /\ snapshot = [id \in WalIds |-> <<>>]
     /\ boundary = [manifestId |-> 0, version |-> 0]
     /\ wState = [w \in Writers |-> INITIAL_MANIFEST_LOAD]
     /\ wEpoch = [w \in Writers |-> 0]
-    /\ wManifest = [w \in Writers |-> NIL]
+    /\ wManifest = [w \in Writers |-> NoManifest]
     /\ wRefreshState = [w \in Writers |-> REFRESH_LOAD]
     /\ wNextWalId = [w \in Writers |-> 1]
     /\ wMachineData = [w \in Writers |-> <<>>]
@@ -980,8 +1180,13 @@ Init ==
     /\ wSnapshotId = [w \in Writers |-> 0]
     /\ gcType = [gc \in GarbageCollectors |-> NIL]
     /\ gcState = [gc \in GarbageCollectors |-> IDLE]
-    /\ gcBoundary = [gc \in GarbageCollectors |-> NIL]
-    /\ gcManifest = [gc \in GarbageCollectors |-> NIL]
+    /\ gcBoundary = [gc \in GarbageCollectors |-> NoBoundary]
+    /\ gcManifest = [gc \in GarbageCollectors |-> NoManifest]
+    /\ wrNextWalId = 1
+    /\ wrData = <<>>
+    /\ drState = DR_LOAD_MANIFEST
+    /\ drManifest = NoManifest
+    /\ drMachineData = <<>>
     /\ auxRestarts = 0
     /\ auxUsedValues = {}
     /\ auxWrittenEntries = <<>>
@@ -1016,6 +1221,9 @@ Next ==
         \/ DeleteManifest(gc)
         \/ DeleteWalEntry(gc)
         \/ DeleteSnapshot(gc)
+    \/ WalReaderReadNext
+    \/ DbReaderLoadManifest
+    \/ DbReaderProbeAndReplay
         
 Fairness ==
     \A w \in Writers :
@@ -1046,6 +1254,9 @@ Fairness ==
         /\ WF_vars(DeleteManifest(gc))
         /\ WF_vars(DeleteWalEntry(gc))
         /\ WF_vars(DeleteSnapshot(gc))
+    /\ WF_vars(WalReaderReadNext)
+    /\ WF_vars(DbReaderLoadManifest)
+    /\ WF_vars(DbReaderProbeAndReplay)
 
 Spec == Init /\ [][Next]_vars
 LivenessSpec == Init /\ [][Next]_vars /\ Fairness
